@@ -114,7 +114,15 @@ def post_translation(channel: str, thread_ts: str, translation: str, original_la
 def handle_message_event(event: dict):
     """Handle an incoming message event"""
     # Ignore messages from bots (including ourselves)
-    if event.get("bot_id") or event.get("subtype"):
+    if event.get("bot_id"):
+        return
+
+    # Most message subtypes (joins, edits, bot posts, etc.) should be skipped,
+    # but file_share is how Slack delivers messages that contain a photo or
+    # video - those still need their caption text translated. Blocking every
+    # subtype here was silently dropping all media messages.
+    subtype = event.get("subtype")
+    if subtype and subtype != "file_share":
         return
     
     text = event.get("text", "")
@@ -205,3 +213,4 @@ class handler(BaseHTTPRequestHandler):
         self.send_header('Content-Type', 'text/plain')
         self.end_headers()
         self.wfile.write(b'Brendy Translation Bot is running!')
+
