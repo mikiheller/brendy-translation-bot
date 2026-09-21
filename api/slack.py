@@ -13,6 +13,14 @@ from http.server import BaseHTTPRequestHandler
 # Lazy-load clients to avoid initialization errors
 _slack_client = None
 _openai_client = None
+_translator_bot_identity = None
+
+# Instinct posts as a Slack bot. Only admit external bot-authored messages in
+# Miki, Jake, and Brendy's group DM so other workspace bots cannot trigger
+# translations (or loops) elsewhere.
+INSTINCT_TRANSLATION_CHANNEL = os.environ.get(
+    "INSTINCT_TRANSLATION_CHANNEL", "C0AAA695CKC"
+)
 
 
 def get_slack_client():
@@ -183,10 +191,50 @@ def post_translation(channel: str, thread_ts: str, translation: str, original_la
         print(f"Error posting message: {e}")
 
 
+def get_translator_bot_identity() -> set[str]:
+    """Return identifiers Slack may put on this translator's own messages."""
+    global _translator_bot_identity
+    if _translator_bot_identity is None:
+        identity = set()
+        configured_bot_id = os.environ.get("TRANSLATOR_BOT_ID")
+        if configured_bot_id:
+            identity.add(configured_bot_id)
+        try:
+            auth = get_slack_client().auth_test()
+            for key in ("bot_id", "user_id"):
+                if auth.get(key):
+                    identity.add(auth[key])
+        except Exception as e:
+            # If auth lookup fails, fail closed for bot messages below rather
+            # than risk translating our own reply and creating a loop.
+            print(f"Error identifying translator bot: {e}")
+        _translator_bot_identity = identity
+    return _translator_bot_identity
+
+
+def should_translate_message(event: dict) -> bool:
+    """Accept human messages and external bot posts in the Brendy group DM."""
+    bot_id = event.get("bot_id")
+    subtype = event.get("subtype")
+
+    if bot_id:
+        # Instinct-authored posts arrive as bot messages. Keep this exception
+        # channel-scoped and explicitly reject our own output.
+        if event.get("channel") != INSTINCT_TRANSLATION_CHANNEL:
+            return False
+        translator_ids = get_translator_bot_identity()
+        if not translator_ids or bot_id in translator_ids or event.get("user") in translator_ids:
+            return False
+        return subtype in (None, "bot_message", "file_share")
+
+    # Human media messages arrive as file_share. Other subtypes are edits,
+    # joins, deletions, and similar events that should not be translated.
+    return subtype in (None, "file_share")
+
+
 def handle_message_event(event: dict):
     """Handle an incoming message event"""
-    # Ignore messages from bots (including ourselves)
-    if event.get("bot_id") or event.get("subtype"):
+    if not should_translate_message(event):
         return
     
     text = event.get("text", "")
